@@ -33,6 +33,7 @@ from tqdm import tqdm
 from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
+from prune import prune_step
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -51,6 +52,7 @@ def training(
         save_iterations,
         checkpoint, 
         debug_from,
+        pruning_config=None,
         ):
     
     first_iter = 0
@@ -249,6 +251,13 @@ def training(
                 removed_them = True
                 new_round = False
 
+            # Apply pruning if enabled
+            if pruning_config and pruning_config.get('enable_pruning', False):
+                try:
+                    prune_step(triangles, render_pkg, gt_image, iteration, pruning_config)
+                except Exception as e:
+                    print(f"Warning: Pruning failed at iteration {iteration}: {e}")
+
             if iteration < opt.iterations:
                 triangles.optimizer.step()
                 triangles.optimizer.zero_grad(set_to_none = True)
@@ -348,6 +357,15 @@ if __name__ == "__main__":
     parser.add_argument("--no_dome", action="store_true", default=False)
     parser.add_argument("--outdoor", action="store_true", default=False)
     
+    # Pruning arguments
+    parser.add_argument("--enable_pruning", action="store_true", default=False, help="Enable triangle pruning during training")
+    parser.add_argument("--prune_interval", type=int, default=1000, help="Pruning interval in iterations")
+    parser.add_argument("--prune_warmup", type=int, default=2000, help="Iterations before starting pruning")
+    parser.add_argument("--prune_max_iter", type=int, default=25000, help="Stop pruning after this iteration")
+    parser.add_argument("--prune_keep_ratio", type=float, default=0.9, help="Fraction of triangles to keep during pruning")
+    parser.add_argument("--prune_min_triangles", type=int, default=1000, help="Minimum number of triangles to maintain")
+    parser.add_argument("--prune_score_type", type=str, default="combined", choices=["opacity", "visibility", "residual", "combined"], help="Type of scoring for pruning")
+    
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
 
@@ -358,6 +376,20 @@ if __name__ == "__main__":
     # Initialize system state (RNG)
     safe_state(args.quiet)
 
+    # Setup pruning configuration
+    pruning_config = None
+    if args.enable_pruning:
+        pruning_config = {
+            'enable_pruning': True,
+            'prune_interval': args.prune_interval,
+            'warmup_steps': args.prune_warmup,
+            'max_iterations': args.prune_max_iter,
+            'keep_ratio': args.prune_keep_ratio,
+            'min_triangles': args.prune_min_triangles,
+            'score_type': args.prune_score_type
+        }
+        print(f"Pruning enabled with config: {pruning_config}")
+    
     # Configure and run training
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
     training(lp.extract(args),
@@ -369,6 +401,7 @@ if __name__ == "__main__":
              args.save_iterations,
              args.start_checkpoint,
              args.debug_from,
+             pruning_config,
              )
     
     # All done
